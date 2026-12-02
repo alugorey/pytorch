@@ -706,6 +706,9 @@ bool Context::ckGemmSupported() {
       return false;
     }
     for (auto index : c10::irange(detail::getCUDAHooks().deviceCount())) {
+      if (refuseCKOnGfx1250A0(index)) {
+        return false;
+      }
       if (!detail::getCUDAHooks().isGPUArch(supported_archs, index)) {
         TORCH_WARN_ONCE(
             "Attempting to use CK GEMM on an unsupported architecture! Cannot "
