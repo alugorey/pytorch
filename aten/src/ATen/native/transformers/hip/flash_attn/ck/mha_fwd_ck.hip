@@ -378,15 +378,14 @@ mha_fwd_ck(const at::Tensor &q,                      // batch_size x seqlen_q x 
         p = at::empty({ 0, 0, 0, 0 }, opts.dtype(at::kByte));
     }
 
-    uint64_t drop_seed = 1, drop_offset = 0;
     at::Tensor seed_t, offset_t;
     int64_t counter_offset = batch_size * num_heads * ck_tile::get_warp_size();
 
-
-    // rng_state is used to pass philox params to CK in a type it likes i.e. uint64
-    auto rng_state_options = at::TensorOptions().dtype(at::kUInt64).device(at::kCUDA);
-    auto rng_state = at::zeros({2}, rng_state_options.dtype(at::kUInt64));
-    auto _unused = at::empty({}, at::dtype(c10::kUInt64).device(at::kCUDA));
+    // rng_state is the philox {seed, offset} CK reads on the device. It is filled on
+    // the stream from the generator's PhiloxCudaState, which holds device pointers
+    // during CUDA graph capture, so nothing is read on the host and every replay
+    // gets the generator's current values.
+    auto rng_state = at::zeros({2}, at::TensorOptions().dtype(at::kUInt64).device(at::kCUDA));
 
     if (p_dropout > 0.0)  {
 
@@ -396,10 +395,11 @@ mha_fwd_ck(const at::Tensor &q,                      // batch_size x seqlen_q x 
         // See Note [Acquire lock when using random generators]
         std::lock_guard<std::mutex> lock(gen->mutex_);
         auto philox_args = gen->philox_cuda_state(counter_offset);
-
-        std::tie(drop_seed, drop_offset) = at::cuda::philox::unpack(philox_args);
-        rng_state[0] = *(reinterpret_cast<int64_t*>(&drop_seed));
-        rng_state[1] = *(reinterpret_cast<int64_t*>(&drop_offset));
+        hipLaunchKernelGGL(
+            flash::ParsePhiloxCudaState, dim3(1), dim3(64), 0, at::cuda::getCurrentCUDAStream(), philox_args, rng_state.data_ptr<uint64_t>());
+        // Return what the kernel uses, so mha_bwd_ck regenerates the same mask.
+        seed_t = rng_state[0];
+        offset_t = rng_state[1];
 
     } else {
         seed_t = at::empty({}, at::dtype(at::kLong).device(at::kCUDA));
@@ -411,8 +411,8 @@ mha_fwd_ck(const at::Tensor &q,                      // batch_size x seqlen_q x 
     {
       attn_bias = attn_bias_;
     }
-    drop_seed_offset.first = rng_state[0].data_ptr<uint64_t>();
-    drop_seed_offset.second = rng_state[1].data_ptr<uint64_t>();
+    drop_seed_offset.first = rng_state.data_ptr<uint64_t>();
+    drop_seed_offset.second = rng_state.data_ptr<uint64_t>() + 1;
 
     // An empty batch or key sequence has no work: the tensors allocated above are
     // already the correct empty result, so skip the launch rather than reject it.
@@ -463,16 +463,6 @@ mha_fwd_ck(const at::Tensor &q,                      // batch_size x seqlen_q x 
         out = out.transpose(1, 2).reshape({batch_size, 1, num_heads_k * seqlen_q, head_size});
         q_padded = q_padded.transpose(1, 2).reshape({batch_size, 1, num_heads_k * seqlen_q, head_size});
         softmax_lse = softmax_lse.reshape({batch_size, num_heads_k * seqlen_q, 1});
-    }
-    // Before returning populate seed_t and offset_t if dropout is used. Use the
-    // host values: rng_state is filled by async kernels, so dereferencing its
-    // device pointer here reads stale memory when the GPU is busy.
-    if(p_dropout > 0.0)
-    {
-        seed_t = at::scalar_tensor(at::Scalar(drop_seed),
-                                   at::dtype(at::kUInt64).device(at::kCUDA));
-        offset_t = at::scalar_tensor(at::Scalar(drop_offset),
-                                   at::dtype(at::kUInt64).device(at::kCUDA));
     }
     // Note: These are propagated up to the return of mha_fwd(). comments
     //       represent the assignments at that level
