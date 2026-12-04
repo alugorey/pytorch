@@ -360,8 +360,11 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
     }
 
     int64_t counter_offset = batch_size * num_heads * ck_tile::get_warp_size();
-    auto rng_state = at::empty({2}, opts.dtype(at::kLong));
-    auto rng_state_ptr = reinterpret_cast<uint64_t*>(rng_state.data_ptr());
+    // Same as mha_fwd_ck: unpack the philox seed/offset on the host, hand them to
+    // CK in a device uint64 rng_state, and return the host values below so that
+    // mha_varlen_bwd_ck regenerates the same dropout mask.
+    uint64_t drop_seed = 1, drop_offset = 0;
+    auto rng_state = at::zeros({2}, opts.dtype(at::kUInt64));
 
     if (p_dropout > 0.0)  {
         auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
@@ -369,9 +372,11 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
         // See Note [Acquire lock when using random generators]
         std::lock_guard<std::mutex> lock(gen->mutex_);
         auto philox_args = gen->philox_cuda_state(counter_offset);
-        hipLaunchKernelGGL(
-            flash::ParsePhiloxCudaState, dim3(1), dim3(64), 0, at::cuda::getCurrentCUDAStream(), philox_args, rng_state_ptr);
+        std::tie(drop_seed, drop_offset) = at::cuda::philox::unpack(philox_args);
+        rng_state[0] = *(reinterpret_cast<int64_t*>(&drop_seed));
+        rng_state[1] = *(reinterpret_cast<int64_t*>(&drop_offset));
     }
+    auto rng_state_ptr = rng_state.data_ptr<uint64_t>();
 
     // remove const from attn_bias_
     std::optional<at::Tensor> attn_bias;
@@ -433,9 +438,16 @@ mha_varlen_fwd_ck(const at::Tensor &q,                   // total_q x num_heads 
         p = unpack_varlen_dropout_randval(p, cu_seqlens_q, cu_seqlens_k, batch_size, max_seqlen_q);
     }
 
-    //return kludge -- TODO:: REMOVE
-    at::Tensor seed_t = at::empty({}, at::dtype(at::kLong));
-    at::Tensor offset_t = at::empty({}, at::dtype(at::kLong));
+    // The philox seed/offset this forward used, as in mha_fwd_ck: from the host
+    // values, since rng_state is filled asynchronously.
+    at::Tensor seed_t, offset_t;
+    if (p_dropout > 0.0) {
+        seed_t = at::scalar_tensor(at::Scalar(drop_seed), at::dtype(at::kUInt64).device(at::kCUDA));
+        offset_t = at::scalar_tensor(at::Scalar(drop_offset), at::dtype(at::kUInt64).device(at::kCUDA));
+    } else {
+        seed_t = at::empty({}, at::dtype(at::kLong).device(at::kCUDA));
+        offset_t = at::empty({}, at::dtype(at::kLong).device(at::kCUDA));
+    }
 
     return {out, q_padded, k_padded, v_padded, softmax_lse, seed_t, offset_t, p};
 }
