@@ -535,7 +535,15 @@ _efficient_attention_backward(
 
   // See Note [Seed and Offset Device]
   at::PhiloxCudaState rng_engine_inputs;
-  if (use_dropout) {
+#ifdef USE_ROCM
+  // CK's seed/offset are device uint64 tensors that mha_bwd_ck reads on the
+  // device; don't read them on the host here.
+  const bool use_ck_dropout = use_dropout &&
+      at::globalContext().getROCmFAPreferredBackend() == at::ROCmFABackend::Ck;
+#else
+  constexpr bool use_ck_dropout = false;
+#endif
+  if (use_dropout && !use_ck_dropout) {
     if (at::cuda::currentStreamCaptureStatus() ==
         at::cuda::CaptureStatus::None) {
       rng_engine_inputs = at::PhiloxCudaState(

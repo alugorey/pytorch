@@ -1661,7 +1661,19 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt> _efficient_
   const bool in_capture_stream =
       at::cuda::currentStreamCaptureStatus() != at::cuda::CaptureStatus::None;
   auto device = in_capture_stream ? at::kCUDA : at::kCPU;
-  if (use_dropout) {
+#ifdef USE_ROCM
+  // CK draws its own philox seed/offset in mha_fwd_ck and returns the device
+  // values it used; take those below instead of drawing here.
+  const bool use_ck_dropout = use_dropout &&
+      at::globalContext().getROCmFAPreferredBackend() == at::ROCmFABackend::Ck;
+#else
+  constexpr bool use_ck_dropout = false;
+#endif
+  if (use_ck_dropout) {
+    // Placeholders for the empty-input early return; the CK forward replaces them.
+    seed_t = at::zeros({}, query.options().dtype(at::kUInt64));
+    offset_t = at::zeros({}, query.options().dtype(at::kUInt64));
+  } else if (use_dropout) {
     auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
         std::nullopt, at::cuda::detail::getDefaultCUDAGenerator());
 
@@ -1728,15 +1740,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt> _efficient_
     std::optional<Tensor> out(res);
     std::optional<Tensor> seqused_k = std::nullopt;
     std::optional<Tensor> alibi_slopes = std::nullopt;
-    auto
-        [out_,
-         q,
-         k,
-         v,
-         lse,
-         seed_t,
-         offset_t,
-         p] =
+    auto ck_outputs =
             pytorch_flash::mem_eff_forward_ck(
                                     query,
                                     key,
@@ -1754,7 +1758,12 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt> _efficient_
                                     std::nullopt,                         // gen_
                                     seqused_k);                           // seqused_k_
 
-    logsumexp = lse;
+    logsumexp = std::get<4>(ck_outputs);
+    if (use_dropout) {
+      // The seed/offset CK used, so the backward regenerates the same mask.
+      seed_t = std::get<5>(ck_outputs);
+      offset_t = std::get<6>(ck_outputs);
+    }
 #else
     TORCH_CHECK(false, "Attempting to use CK mem_eff_forward backend in a build that has not built CK");
 #endif
