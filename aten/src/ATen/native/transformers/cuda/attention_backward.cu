@@ -605,6 +605,7 @@ _efficient_attention_backward(
                      float(dropout_p),
                      my_softmax_scale,
                      custom_mask_type == 0 ? false : true, // is_causal
+                     custom_mask_type == static_cast<int64_t>(sdp::CustomMaskType::CausalFromTopLeft),
                      false, // deterministic
                      false, // zero_tensors
                      ck_philox_seed,
